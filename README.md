@@ -4,6 +4,8 @@
 
 <img src="icon.svg" width="72" height="72" alt="丝滑会话图标" />
 
+![丝滑会话 0.5.0 宣传图：长会话、长时间运行和切换会话保持顺滑](https://raw.githubusercontent.com/xiaobaga281/dsh-silky/main/assets/promo.png)
+
 让 DSH 在长会话、长时间运行、会话切换时保持顺滑，同时**不改折叠/展开动画、不动消息组件结构、不改会话内容**。
 
 0.5.0 是一个「只做安全事」的版本：只使用 DSH 公开的方法与标准 CSS 能力，不包装任何消息组件、不监听 DOM 属性批量挂载、不因鼠标悬停额外打开其他会话、不直接修改会话内部的私有字段。
