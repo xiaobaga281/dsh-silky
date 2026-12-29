@@ -1,6 +1,6 @@
 {
   "name": "dsh-silky",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "丝滑会话：让 DSH 长会话、长时间运行和切换会话保持顺滑的轻量优化插件。",
   "license": "MIT",
   "author": "xiaobaga281",
@@ -34,7 +34,8 @@
   ],
   "scripts": {
     "test": "node --test test/client.test.mjs test/host.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --test test/client.test.mjs test/host.test.mjs"
+    "check": "node --check index.js && node --check client.js && node --test test/client.test.mjs test/host.test.mjs",
+    "test:browser": "node test/browser.test.mjs"
   },
   "engines": {
     "dsh": ">=0.4.0-alpha.1 <0.5.0",
