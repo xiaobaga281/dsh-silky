@@ -1,5 +1,5 @@
 /**
- * Real Edge (Chromium) headless verification of dsh-silky 0.6.0.
+ * Real Edge (Chromium) headless verification of dsh-silky 0.7.0.
  * - Zero npm dependencies: uses Node built-ins (http, child_process, fs, os, path) and global WebSocket (CDP).
  * - Never touches the user's running DSH process or screen: launches an isolated headless Edge with its own temp profile.
  * Run: node test/browser.test.mjs
@@ -306,6 +306,89 @@ try {
     }
 
     // ------------------------------------------------------------------
+    // 1b. Expanded long-run group member skipping + capped scroller untouched + real motion detection
+    // ------------------------------------------------------------------
+    {
+      const { column, rowParent } = makeSessionDom(true);
+      document.documentElement.setAttribute('data-dsh-silky', 'on');
+      const styleEl = document.createElement('style');
+      styleEl.textContent = mod.buildCss();
+      document.head.appendChild(styleEl);
+
+      const mkInner = (i) => {
+        const r = document.createElement('div');
+        r.className = 'seat';
+        r.setAttribute('data-chat-flow-key', 'inner-' + i);
+        const p = document.createElement('div');
+        p.style.height = '80px';
+        p.textContent = 'run member ' + i;
+        r.appendChild(p);
+        return r;
+      };
+      const expanded = document.createElement('div');
+      expanded.setAttribute('data-chat-flow-key', 'group-expanded');
+      expanded.setAttribute('data-chat-group-key', 'group-expanded');
+      expanded.setAttribute('data-group-expanded-mode', '');
+      const expBody = document.createElement('div');
+      expBody.setAttribute('data-step-process-body', '');
+      const expContent = document.createElement('div');
+      expContent.setAttribute('data-step-process-content', '');
+      expContent.setAttribute('data-chat-flow', '');
+      const expRows = [];
+      for (let i = 0; i < 100; i++) {
+        const r = mkInner(i);
+        expRows.push(r);
+        expContent.appendChild(r);
+      }
+      expBody.appendChild(expContent);
+      expanded.appendChild(expBody);
+      rowParent.appendChild(expanded);
+      await sleep(80);
+
+      const nearH = expRows[0].offsetHeight;
+      const farCv = getComputedStyle(expRows[99]).contentVisibility;
+      const farH = expRows[99].offsetHeight;
+      check(getComputedStyle(expRows[0]).contentVisibility === 'auto' && Math.abs(nearH - 82) < 2,
+        'expanded group near viewport member renders at full ~82px height', { nearH });
+      check(farCv === 'auto' && farH <= 62,
+        'expanded long-run group far member row skips layout (~56px estimate instead of 80px)', { farCv, farH });
+
+      // Real fold motion on the group must restore full layout immediately.
+      expanded.setAttribute('data-chat-motion', 'reveal');
+      await sleep(20);
+      check(getComputedStyle(expRows[99]).contentVisibility === 'visible' && expRows[99].offsetHeight >= 78,
+        'expanded group in reveal motion keeps every member fully laid out', { cv: getComputedStyle(expRows[99]).contentVisibility, h: expRows[99].offsetHeight });
+      expanded.removeAttribute('data-chat-motion');
+      await sleep(20);
+
+      // Input fold batch on the column must also restore full layout for expanded members.
+      column.setAttribute('data-input-fold', '');
+      await sleep(20);
+      check(getComputedStyle(expRows[99]).contentVisibility === 'visible' && expRows[99].offsetHeight >= 78,
+        'input-fold batch disables expanded member skipping', { cv: getComputedStyle(expRows[99]).contentVisibility, h: expRows[99].offsetHeight });
+      column.removeAttribute('data-input-fold');
+      await sleep(20);
+      check(getComputedStyle(expRows[99]).contentVisibility === 'auto' && expRows[99].offsetHeight <= 62,
+        'expanded member skipping resumes after input-fold ends', { h: expRows[99].offsetHeight });
+
+      // Column-level empty data-chat-motion (model running scope) is NOT real motion; row fold/reveal values are.
+      column.setAttribute('data-chat-motion', '');
+      await sleep(10);
+      check(document.querySelector(mod.MOTION_SELECTOR) === null, 'column-level empty data-chat-motion is not matched as motion');
+      check(mod.readViewState(document).motion === false, 'readViewState reports motion=false while model runs with only column scope');
+      expRows[0].setAttribute('data-chat-motion', 'collapse');
+      check(document.querySelector(mod.MOTION_SELECTOR) === expRows[0], 'row data-chat-motion="collapse" is matched');
+      check(mod.readViewState(document).motion === true, 'readViewState reports motion=true for real row fold');
+      expRows[0].setAttribute('data-chat-motion', 'reveal');
+      check(document.querySelector(mod.MOTION_SELECTOR) === expRows[0], 'row data-chat-motion="reveal" is matched');
+      expRows[0].removeAttribute('data-chat-motion');
+      column.removeAttribute('data-chat-motion');
+
+      styleEl.remove();
+      document.getElementById('app').innerHTML = '';
+    }
+
+    // ------------------------------------------------------------------
     // 2. Real fold collapse + reveal transition measurement on off-screen row (after render memory)
     // ------------------------------------------------------------------
     {
@@ -505,6 +588,53 @@ try {
 
       results.bench = { rows: 2000, skipOffLayoutMs: Number(offLayoutMs.toFixed(2)), skipOnLayoutMs: Number(onLayoutMs.toFixed(2)) };
       check(onLayoutMs < offLayoutMs * 0.8, '2,000-row mount layout is substantially faster with plugin skipping ON', results.bench);
+
+      // Inner rows of one flat/expanded long-running process group (1,500 members).
+      const buildExpanded = () => {
+        rowParent.innerHTML = '';
+        const group = document.createElement('div');
+        group.className = 'seat';
+        group.setAttribute('data-chat-flow-key', 'bench-group');
+        group.setAttribute('data-chat-group-key', 'bench-group');
+        group.setAttribute('data-group-expanded-mode', '');
+        const body = document.createElement('div');
+        body.setAttribute('data-step-process-body', '');
+        const content = document.createElement('div');
+        content.setAttribute('data-step-process-content', '');
+        content.setAttribute('data-chat-flow', '');
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < 1500; i++) {
+          const seat = document.createElement('div');
+          seat.className = 'seat';
+          seat.setAttribute('data-chat-flow-key', 'member-' + i);
+          const p = document.createElement('div');
+          p.style.padding = '12px';
+          p.textContent = 'Step ' + i + ' — 模拟长时间连续调用工具产生的过程消息内容。';
+          seat.appendChild(p);
+          frag.appendChild(seat);
+        }
+        content.appendChild(frag);
+        body.appendChild(content);
+        group.appendChild(body);
+        rowParent.appendChild(group);
+      };
+      buildExpanded(); void rowParent.offsetHeight;
+      document.documentElement.setAttribute('data-dsh-silky', 'off');
+      buildExpanded();
+      let i0 = performance.now();
+      void rowParent.offsetHeight;
+      const innerOffMs = performance.now() - i0;
+      document.documentElement.setAttribute('data-dsh-silky', 'on');
+      buildExpanded();
+      i0 = performance.now();
+      void rowParent.offsetHeight;
+      const innerOnMs = performance.now() - i0;
+      results.bench.innerRows = 1500;
+      results.bench.innerOffLayoutMs = Number(innerOffMs.toFixed(2));
+      results.bench.innerOnLayoutMs = Number(innerOnMs.toFixed(2));
+      check(innerOnMs < innerOffMs * 0.8,
+        '1,500-row expanded long-run group layout is substantially faster with plugin skipping ON',
+        { off: results.bench.innerOffLayoutMs, on: results.bench.innerOnLayoutMs });
 
       styleEl.remove();
       document.documentElement.removeAttribute('data-dsh-silky');

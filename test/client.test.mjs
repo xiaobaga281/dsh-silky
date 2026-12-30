@@ -227,7 +227,7 @@ function goodState(extra = {}) {
   return {
     present: true, followingTail: true, motion: false, historyEdge: true, historyBusy: false,
     enabled: true, running: false, historyIdle: true, pendingSubmissions: false, documentHidden: false,
-    retainedConversation: true, events: 2000, ...extra,
+    retainedConversation: true, events: 900, ...extra,
   }
 }
 
@@ -270,6 +270,54 @@ function sessionSnapshotDefault() {
   return { openState: 'open', running: false, loadingOlder: false, historyLoadStatus: 'idle', removed: false, awaitingFirstTurn: false, pendingSubmissions: [] }
 }
 
+function stepEntries({ steps = 100, perStep = 10, startSeq = 1 } = {}) {
+  const entries = []
+  let seq = startSeq
+  for (let s = 1; s <= steps; s++) {
+    entries.push({ type: 'event', event: { seq: seq++, type: 'step/start', data: { turn: 1, step: s } } })
+    for (let k = 1; k < perStep; k++) {
+      entries.push({ type: 'event', event: { seq: seq++, type: k === 1 ? 'tool/call' : 'tool/result', data: { turn: 1, step: s } } })
+    }
+  }
+  return entries
+}
+
+/** Fake Session with the exact own fields/methods probed by the guarded step-aligned trim fallback. */
+function internalsSession({ entries = stepEntries(), officialAfter = null } = {}) {
+  let current = entries
+  const stats = { officialCalls: 0, consumeCalls: 0, bufferedCalls: [], replaceArgs: [], dirty: 0 }
+  const session = {
+    baseSeq: current[0]?.event?.seq ?? 0,
+    hasMore: false,
+    historyWasPartial: false,
+    olderRequest: null,
+    pendingHistory: null,
+    events: {
+      bufferOlder(older, firstSeq, hostHasMore) {
+        stats.bufferedCalls.push({ older, firstSeq, hostHasMore })
+      },
+    },
+    eventSource: {
+      getSnapshot: () => ({ entries: current }),
+      replace(next, reset) { stats.replaceArgs.push({ next, reset }); current = next },
+    },
+    notifier: { markDirty() { stats.dirty++ } },
+    consumeOlder() { stats.consumeCalls++ },
+    getSnapshot() {
+      return {
+        openState: 'open', running: true, loadingOlder: false, historyLoadStatus: 'idle',
+        removed: false, awaitingFirstTurn: false, pendingSubmissions: [],
+      }
+    },
+    bufferOlder() {
+      stats.officialCalls++
+      if (typeof officialAfter === 'number') current = current.slice(current.length - officialAfter)
+    },
+    subscribe() { return () => {} },
+  }
+  return { session, stats, getEntries: () => current }
+}
+
 function makeSynced(initial) {
   let value = initial
   const listeners = new Set()
@@ -310,51 +358,58 @@ function buildApplyCtx(sessionMap, currentBox, opts = {}) {
 
 test('client bundle declares module id, exports and inject list', () => {
   const { mod } = loadClient()
-  for (const fn of ['apply', 'buildCss', 'readViewState', 'shouldTrim', 'trimSessionWindow', 'trimActiveSession', 'activeTrimTarget', 'sessionQuietForBufferOlder', 'publishedEventCount', 'readConversationRetention', 'scheduleAtIdle']) {
+  for (const fn of ['apply', 'buildCss', 'readViewState', 'shouldTrim', 'trimSessionWindow', 'trimActiveSession', 'activeTrimTarget', 'sessionQuietForBufferOlder', 'publishedEventCount', 'readConversationRetention', 'scheduleAtIdle', 'planStepTrim', 'canStepTrim', 'stepTrimSession']) {
     assert.equal(typeof mod[fn], 'function', `export ${fn}`)
   }
   assert.deepEqual([...mod.inject], ['slots', 'locale', 'configForms'])
   assert.equal(mod.NS, 'dsh-silky')
 })
 
-test('package.json is at 0.6.0 and exposes client bundle for Web', async () => {
+test('package.json is at 0.7.0 and exposes client bundle for Web', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.name, 'dsh-silky')
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.7.0')
   assert.equal(pkg.exports['./client'], './client.js')
   assert.ok(pkg.files.includes('client.js'))
   assert.equal(pkg.dsh.client.platform, 'web')
 })
 
-test('source never uses component wrapping, DOM observers, session retain or private session mutations', () => {
+test('source avoids wrapping, observers and session retain; step trim is guarded by an explicit capability probe', () => {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
   for (const forbidden of [
     'MutationObserver', 'IntersectionObserver', 'ResizeObserver',
-    '.retain(', 'sessions.retain(', 'eventSource.replace', 'events.bufferOlder(',
-    '.baseSeq =', '.hasMore =', '.historyWasPartial =',
+    '.retain(', 'sessions.retain(',
     'conversation.chat.node', 'entry.component', 'data-dsh-silky-defer',
     'overflow-anchor',
   ]) {
     assert.ok(!code.includes(forbidden), `forbidden mechanism in source: ${forbidden}`)
   }
-  // Guard positive markers that prove the intended 0.6.0 mechanisms are used.
+  // Guard positive markers that prove the intended mechanisms are used.
   assert.ok(code.includes('React.startTransition'), 'uses React.startTransition')
   assert.ok(code.includes('requestIdleCallback'), 'uses idle callback scheduling')
   assert.ok(code.includes('readConversationRetention'), 'uses read-only retention info')
+  assert.ok(code.includes('Object.getOwnPropertyDescriptor(session, key)'), 'probes writable own fields before step trim')
+  assert.ok(code.includes('canStepTrim(session)') && code.includes('eventSource.replace(kept, true)'), 'step trim mirrors official buffering only after probe')
+  assert.ok(code.includes('data-chat-motion="collapse"') && code.includes('data-chat-motion="reveal"'), 'real motion selector is scoped to actual fold/reveal values')
 })
 
-test('buildCss skips ONLY direct top-level rows with low specificity and beats them via motion overrides', () => {
+test('buildCss skips top-level rows and expanded-run member rows, leaves capped group scrollers untouched, and overrides win', () => {
   const { mod } = loadClient()
   const css = mod.buildCss()
-  assert.ok(!css.includes('data-input-fold'), 'CSS must not touch data-input-fold')
-  assert.ok(!/\btransition\s*:/.test(css.replace(/\/\*[\s\S]*?\*\//g, '')), 'CSS never touches transitions')
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '')
+  // data-input-fold appears only as a safety exclusion on expanded group rows; no rule styles it directly.
+  assert.ok(!/\btransition\s*:/.test(stripped), 'CSS never touches transitions')
   assert.ok(!css.includes('!important'), 'CSS never uses !important')
   const rules = rulesOf(css)
-  const skip = rules.find((r) => r.body.includes('content-visibility:auto'))
-  assert.ok(skip)
-  // Two shallow paths: direct children of main column, or direct children of its [data-slot="conversation.chat.flow"] anchor.
-  assert.equal(skip.selectors.length, 2)
-  for (const skipSel of skip.selectors) {
+  const skipRules = rules.filter((r) => r.body.includes('content-visibility:auto'))
+  assert.equal(skipRules.length, 2, 'one top-level skip rule and one expanded-group inner skip rule')
+  const topSkip = skipRules.find((r) => r.selectors.some((s) => s.includes('[data-slot="conversation.chat.flow"]')))
+  const innerSkip = skipRules.find((r) => r.selectors.some((s) => s.includes('[data-step-process-content]')))
+  assert.ok(topSkip && innerSkip)
+
+  // Two shallow top-level paths: direct children of main column, or direct children of its slot outlet.
+  assert.equal(topSkip.selectors.length, 2)
+  for (const skipSel of topSkip.selectors) {
     assert.ok(skipSel.startsWith(`html[${mod.ROOT_ATTR}="on"] :where(`))
     assert.ok(skipSel.includes('> '))
     assert.ok(skipSel.includes('[data-chat-flow]:not([data-chat-flow] [data-chat-flow])'))
@@ -362,19 +417,35 @@ test('buildCss skips ONLY direct top-level rows with low specificity and beats t
     assert.ok(skipSel.includes(':not([data-chat-motion])'))
     assert.ok(skipSel.includes(':not([data-chat-empty])'))
     assert.ok(!skipSel.includes('data-chat-group-key'))
-    // Must NOT contain unbounded descendant combinator to rows (only child `>` paths).
     assert.ok(skipSel.split(':where([data-chat-flow-key]')[0].trim().endsWith('>'))
   }
-  assert.ok(skip.selectors.some((s) => s.includes('[data-slot="conversation.chat.flow"]')))
-  assert.equal(specificity(skip.selectors[0])[0], specificity(skip.selectors[1])[0], 'both skip paths share (0,1,x) specificity')
+  assert.equal(specificity(topSkip.selectors[0])[0], specificity(topSkip.selectors[1])[0], 'both top skip paths share (0,1,x) specificity')
 
-  const full = rules.find((r) => r.body === 'content-visibility:visible')
-  assert.ok(full)
-  assert.equal(full.selectors.length, 4)
-  assert.ok(full.selectors.some((s) => s.endsWith('[data-chat-flow-key][data-chat-motion]:not([hidden])')))
-  for (const sel of full.selectors) {
+  // One inner selector, using only expanded/uncapped groups and direct member rows.
+  assert.equal(innerSkip.selectors.length, 1)
+  const innerSel = innerSkip.selectors[0]
+  assert.ok(innerSel.startsWith(`html[${mod.ROOT_ATTR}="on"] :where(`))
+  assert.ok(innerSel.includes('[data-group-expanded-mode]'))
+  assert.ok(innerSel.includes(':not([data-chat-motion])'))
+  assert.ok(innerSel.includes(':not([hidden])'))
+  assert.ok(innerSel.includes(':not([data-input-fold] *)'))
+  assert.ok(innerSel.includes('> :where([data-chat-flow-key]'))
+  assert.ok(innerSel.includes(':not([data-chat-motion])'))
+  assert.ok(!innerSel.includes('[data-step-process-body] [data-chat-flow-key]'), 'never descendants of capped inner scroller')
+  assert.ok(innerSkip.body.includes(`auto ${mod.INNER_ROW_ESTIMATE_PX}px`))
+
+  const fullRules = rules.filter((r) => r.body === 'content-visibility:visible')
+  assert.equal(fullRules.length, 2)
+  const topFull = fullRules.find((r) => r.selectors.some((s) => s.includes('[data-slot="conversation.chat.flow"]')))
+  const innerFull = fullRules.find((r) => r.selectors.some((s) => s.includes('[data-step-process-content]')))
+  assert.ok(topFull && innerFull)
+  assert.equal(topFull.selectors.length, 4)
+  assert.equal(innerFull.selectors.length, 2)
+  assert.ok(topFull.selectors.some((s) => s.endsWith('[data-chat-flow-key][data-chat-motion]:not([hidden])')))
+  const allSkips = [...topSkip.selectors, ...innerSkip.selectors]
+  for (const sel of [...topFull.selectors, ...innerFull.selectors]) {
     assert.ok(sel.includes(':not([hidden])'))
-    for (const skipSel of skip.selectors) {
+    for (const skipSel of allSkips) {
       assert.ok(compareSpec(specificity(sel), specificity(skipSel)) > 0, `override (${specificity(sel)}) must beat skip (${specificity(skipSel)}): ${sel}`)
     }
   }
@@ -415,11 +486,13 @@ test('readViewState probes official attributes in O(1) and never calls querySele
   assert.equal(mod.readViewState(viewStub({ following: false }).document).followingTail, false)
 })
 
-test('shouldTrim respects idle, retention, following-tail, motion, threshold and timing gates', () => {
+test('shouldTrim allows running, respects motion/retention/following/pending/history and adaptive quiet gates', () => {
   const { mod } = loadClient()
   assert.equal(mod.shouldTrim(goodState(), goodTiming()), true)
+  assert.equal(mod.shouldTrim(goodState({ running: true }), goodTiming()), true, 'running session may trim')
+  assert.equal(mod.shouldTrim(goodState({ running: undefined }), goodTiming()), true, 'running flag is not a gate')
   for (const bad of [
-    { running: true }, { running: undefined }, { historyIdle: false }, { pendingSubmissions: true },
+    { historyIdle: false }, { pendingSubmissions: true },
     { documentHidden: true }, { motion: true }, { historyBusy: true }, { followingTail: false },
     { present: false }, { enabled: false }, { retainedConversation: false },
     { events: mod.TRIM_MIN_EVENTS - 1 },
@@ -436,17 +509,27 @@ test('shouldTrim respects idle, retention, following-tail, motion, threshold and
   assert.equal(mod.shouldTrim(goodState(), goodTiming({ now, lastErrorAt: now - mod.ERROR_BACKOFF_MS + 1 })), false)
   assert.equal(mod.shouldTrim(goodState(), goodTiming({ now, lastErrorAt: now - mod.ERROR_BACKOFF_MS })), true)
 
+  // Very large windows use a shorter quiet window so repeated clicking cannot starve trimming forever.
+  const urgent = goodState({ events: mod.TRIM_URGENT_EVENTS, running: true })
+  assert.equal(mod.shouldTrim(urgent, goodTiming({ now, lastInteractionAt: now - mod.TRIM_URGENT_QUIET_MS + 1 })), false)
+  assert.equal(mod.shouldTrim(urgent, goodTiming({ now, lastInteractionAt: now - mod.TRIM_URGENT_QUIET_MS })), true)
+  // A non-urgent window still needs the normal 4s quiet time.
+  assert.equal(mod.shouldTrim(goodState(), goodTiming({ now, lastInteractionAt: now - mod.TRIM_URGENT_QUIET_MS })), false)
+
   // Explicit fallback row-count mode (pure function only; runtime never scans DOM for rows).
   assert.equal(mod.shouldTrim(goodState({ events: undefined, rows: mod.TRIM_MIN_ROWS + 1, historyEdge: true }), goodTiming()), true)
   assert.equal(mod.shouldTrim(goodState({ events: undefined, rows: mod.TRIM_MIN_ROWS + 1, historyEdge: false }), goodTiming()), false)
   assert.equal(mod.shouldTrim(goodState({ events: -1, rows: undefined }), goodTiming()), false)
 })
 
-test('sessionQuietForBufferOlder checks public snapshot fields and optional retention/motion context', () => {
+test('sessionQuietForBufferOlder checks public snapshot fields, allows running, and honors retention/motion context', () => {
   const { mod } = loadClient()
   assert.equal(mod.sessionQuietForBufferOlder(fakeSession().session).ok, true)
+  const running = mod.sessionQuietForBufferOlder(fakeSession({ snapshot: { running: true } }).session)
+  assert.equal(running.ok, true, 'running session is eligible')
+  assert.equal(running.running, true)
   for (const bad of [
-    { running: true }, { openState: 'cold' }, { openState: 'loading' }, { loadingOlder: true },
+    { openState: 'cold' }, { openState: 'loading' }, { loadingOlder: true },
     { historyLoadStatus: 'loading' }, { historyLoadStatus: 'pendingConsumption' }, { historyLoadStatus: 'error' },
     { removed: true }, { awaitingFirstTurn: true }, { pendingSubmissions: [{ id: 'p1' }] },
   ]) {
@@ -479,7 +562,7 @@ test('readConversationRetention reads official sessions.retainInfo(id).getSnapsh
   assert.equal(mod.readConversationRetention(makeCtx(undefined, false), 's-1'), undefined)
 })
 
-test('trimSessionWindow calls only official bufferOlder() and never writes private fields or eventSource.replace', () => {
+test('trimSessionWindow uses official bufferOlder first and never writes private fields when it already suffices or fallback is unavailable', () => {
   const { mod } = loadClient()
   let bufferCalls = 0, replaceCalls = 0
   let entries = Array.from({ length: 1500 }, (_, i) => ({ type: 'event', event: { seq: i + 1 } }))
@@ -499,6 +582,7 @@ test('trimSessionWindow calls only official bufferOlder() and never writes priva
   assert.equal(replaceCalls, 0)
   assert.equal(res.ok, true)
   assert.equal(res.reason, 'trimmed')
+  assert.equal(res.mode, 'official')
   assert.equal(res.trimmed, 1100)
 
   const noop = mod.trimSessionWindow(fakeSession({ count: 400 }).session)
@@ -508,6 +592,138 @@ test('trimSessionWindow calls only official bufferOlder() and never writes priva
   const err = mod.trimSessionWindow({ bufferOlder() { throw new Error('boom') } })
   assert.equal(err.ok, false)
   assert.equal(err.reason, 'error')
+})
+
+test('planStepTrim picks the latest step/turn boundary keeping recent events and steps, and refuses unsafe cuts', () => {
+  const { mod } = loadClient()
+  const entries = stepEntries({ steps: 10, perStep: 10 }) // 100 entries, a step/start every 10 entries
+  const planned = mod.planStepTrim(entries, { keepEvents: 25, keepSteps: 2, minCutEvents: 10, minCutRatio: 0.2 })
+  assert.equal(planned.start, 70)
+  assert.equal(planned.before, 100)
+  assert.equal(planned.after, 30)
+  assert.equal(planned.reason, 'ok')
+
+  const minSteps = mod.planStepTrim(entries, { keepEvents: 5, keepSteps: 2, minCutEvents: 10, minCutRatio: 0.2 })
+  assert.equal(minSteps.start, 80)
+  assert.equal(minSteps.before, 100)
+  assert.equal(minSteps.after, 20)
+  assert.equal(minSteps.reason, 'ok')
+
+  const tooLittle = mod.planStepTrim(entries, { keepEvents: 80, keepSteps: 2 })
+  assert.equal(tooLittle.start, 0)
+  assert.equal(tooLittle.reason, 'too-little')
+  assert.ok(mod.TRIM_MIN_CUT_EVENTS >= 200)
+
+  const noBoundary = mod.planStepTrim(Array.from({ length: 300 }, (_, i) => ({ type: 'event', event: { seq: i + 1, type: 'tool/result' } })))
+  assert.equal(noBoundary.reason, 'no-boundary')
+
+  const transient = stepEntries({ steps: 4, perStep: 10 })
+  transient[0] = { type: 'assistant-stream' }
+  const badPrefix = mod.planStepTrim(transient, { keepEvents: 15, keepSteps: 2, minCutEvents: 10, minCutRatio: 0.1 })
+  assert.equal(badPrefix.start, 0)
+  assert.equal(badPrefix.reason, 'transient-prefix')
+
+  const badBoundary = stepEntries({ steps: 4, perStep: 10 })
+  delete badBoundary[20].event.seq
+  assert.equal(mod.planStepTrim(badBoundary, { keepEvents: 15, keepSteps: 2, minCutEvents: 10, minCutRatio: 0.1 }).reason, 'bad-boundary')
+
+  assert.equal(mod.planStepTrim(null).reason, 'too-small')
+  assert.equal(mod.planStepTrim([{ type: 'event', event: { seq: 1 } }]).reason, 'too-small')
+})
+
+test('step trim releases a single mega Turn at a step boundary during running, mirroring official buffering safely', () => {
+  const { mod } = loadClient()
+  const fb = internalsSession({ entries: stepEntries({ steps: 100, perStep: 10 }) })
+  assert.equal(mod.canStepTrim(fb.session), true, 'running session with compatible own fields is probe-safe')
+
+  const res = mod.trimSessionWindow(fb.session)
+  assert.equal(fb.stats.officialCalls, 1, 'official bufferOlder is always tried first')
+  assert.equal(res.ok, true)
+  assert.equal(res.reason, 'trimmed')
+  assert.equal(res.mode, 'step')
+  assert.equal(res.before, 1000)
+  assert.equal(res.after, 280)
+  assert.equal(res.trimmed, 720)
+
+  assert.equal(fb.stats.bufferedCalls.length, 1)
+  assert.equal(fb.stats.bufferedCalls[0].older.length, 720)
+  assert.equal(fb.stats.bufferedCalls[0].older[0].event.seq, 1)
+  assert.equal(fb.stats.bufferedCalls[0].older.at(-1).event.seq, 720)
+  assert.equal(fb.stats.bufferedCalls[0].firstSeq, 721)
+  assert.equal(fb.stats.bufferedCalls[0].hostHasMore, false)
+  assert.equal(fb.session.baseSeq, 721)
+  assert.equal(fb.session.hasMore, true)
+  assert.equal(fb.session.historyWasPartial, true)
+  assert.equal(fb.stats.replaceArgs.length, 1)
+  assert.equal(fb.stats.replaceArgs[0].next.length, 280)
+  assert.equal(fb.stats.replaceArgs[0].next[0].event.seq, 721)
+  assert.equal(fb.stats.replaceArgs[0].reset, true)
+  assert.equal(fb.stats.dirty, 1)
+  assert.equal(fb.stats.consumeCalls, 1)
+  assert.equal(fb.getEntries().length, 280)
+
+  // Official shrinks to two huge Turns, but the remaining window is still >= threshold -> official + step.
+  const fb2 = internalsSession({ entries: stepEntries({ steps: 120, perStep: 10 }), officialAfter: 900 })
+  const res2 = mod.trimSessionWindow(fb2.session)
+  assert.equal(res2.ok, true)
+  assert.equal(res2.mode, 'official+step')
+  assert.equal(res2.before, 1200)
+  assert.equal(res2.after, 280)
+  assert.equal(res2.trimmed, 920)
+  assert.equal(fb2.stats.bufferedCalls[0].older.length, 620)
+  assert.equal(fb2.stats.bufferedCalls[0].firstSeq, 921)
+  assert.equal(fb2.session.baseSeq, 921)
+  assert.equal(fb2.stats.replaceArgs[0].reset, true)
+})
+
+test('step trim refuses mutation when the capability probe fails, paging is active, prefix has transient entries or no step boundary exists', () => {
+  const { mod } = loadClient()
+
+  // Non-writable own baseSeq -> unsupported; official noop result preserved, nothing mutated.
+  const nonWritable = internalsSession()
+  Object.defineProperty(nonWritable.session, 'baseSeq', { value: 1, writable: false, configurable: true })
+  assert.equal(mod.canStepTrim(nonWritable.session), false)
+  const r1 = mod.trimSessionWindow(nonWritable.session)
+  assert.equal(r1.ok, false)
+  assert.equal(r1.reason, 'noop')
+  assert.equal(nonWritable.stats.bufferedCalls.length, 0)
+  assert.equal(nonWritable.stats.replaceArgs.length, 0)
+  assert.equal(nonWritable.session.hasMore, false)
+
+  // Pending history paging blocks custom trim.
+  const paging = internalsSession()
+  paging.session.pendingHistory = { beforeSeq: 1 }
+  assert.equal(mod.canStepTrim(paging.session), false)
+  assert.equal(mod.trimSessionWindow(paging.session).reason, 'noop')
+  assert.equal(paging.stats.replaceArgs.length, 0)
+
+  // Transient prefix: every released entry must be durable, so refuse the cut.
+  const transientEntries = stepEntries({ steps: 100, perStep: 10 })
+  transientEntries[0] = { type: 'assistant-stream' }
+  const transient = internalsSession({ entries: transientEntries })
+  assert.equal(mod.canStepTrim(transient.session), true)
+  assert.equal(mod.trimSessionWindow(transient.session).reason, 'noop')
+  assert.equal(transient.stats.bufferedCalls.length, 0)
+  assert.equal(transient.stats.replaceArgs.length, 0)
+  assert.equal(transient.getEntries().length, 1000)
+
+  // One gigantic step with no step/turn boundary -> cannot cut safely.
+  const noBoundary = internalsSession({ entries: Array.from({ length: 1000 }, (_, i) => ({ type: 'event', event: { seq: i + 1, type: 'tool/result' } })) })
+  assert.equal(mod.trimSessionWindow(noBoundary.session).reason, 'noop')
+  assert.equal(noBoundary.stats.bufferedCalls.length, 0)
+  assert.equal(noBoundary.stats.replaceArgs.length, 0)
+
+  // Missing consumeOlder/events/notifier/eventSource.replace -> unsupported.
+  for (const key of ['consumeOlder', 'notifier', 'events']) {
+    const fb = internalsSession()
+    delete fb.session[key]
+    assert.equal(mod.canStepTrim(fb.session), false, `missing ${key}`)
+    assert.equal(mod.trimSessionWindow(fb.session).reason, 'noop')
+    assert.equal(fb.stats.replaceArgs.length, 0)
+  }
+  const noReplace = internalsSession()
+  delete noReplace.session.eventSource.replace
+  assert.equal(mod.canStepTrim(noReplace.session), false)
 })
 
 test('scheduleAtIdle uses rAF -> idle callback and cancel prevents execution', () => {
@@ -592,9 +808,10 @@ test('apply mounts CSS and switch, defers unpause on return until after first pa
   for (const set of docStub.listeners.values()) assert.equal(set.size, 0)
 })
 
-test('smart trim does zero DOM queries while running or recently active, and executes in idle slot inside startTransition', () => {
+test('smart trim runs while the model is running after quiet, in an idle slot inside startTransition, with zero DOM scans', () => {
   const docStub = viewStub({ flow: true, following: true, motion: false, history: 'idle' })
   const fs = fakeSession({ count: 2400, afterCount: 400 })
+  fs.setSnapshot({ running: true })
   const currentBox = makeSynced({ key: 's-1' })
   const { ctx, cleanups } = buildApplyCtx(new Map([['s-1', fs]]), currentBox)
   const loaded = loadClient(docStub)
@@ -603,27 +820,26 @@ test('smart trim does zero DOM queries while running or recently active, and exe
   const guard = loaded.intervals.find((i) => i.ms === mod.GUARD_INTERVAL_MS)
   assert.ok(guard)
 
-  // Running: 50 ticks must not touch DOM at all.
-  fs.setSnapshot({ running: true })
-  clock.now += 60000
-  for (let i = 0; i < 50; i++) guard.fn()
-  assert.equal(docStub.queryCalls.length, 0, 'no DOM queries while model running')
-  assert.equal(docStub.queryAllCalls.length, 0)
+  // Recent input suppresses scheduling entirely (no DOM queries, no trim).
+  docStub.document.dispatch('wheel')
+  guard.fn()
+  assert.equal(docStub.queryCalls.length, 0, 'no DOM queries while user is active')
   assert.equal(fs.getCalls(), 0)
 
-  // Idle session: schedules into rAF+idle rather than running synchronously in interval.
-  fs.setSnapshot({ running: false })
+  // Still running, but quiet long enough: schedules into rAF+idle rather than trimming synchronously in interval.
+  clock.now += mod.QUIET_INTERACTION_MS + 200
   guard.fn()
   assert.equal(fs.getCalls(), 0, 'must NOT call bufferOlder synchronously inside interval tick')
   loaded.runScheduledTrim()
-  assert.equal(fs.getCalls(), 1)
+  assert.equal(fs.getCalls(), 1, 'long-running session trims while model is still running')
+  assert.equal(fs.session.getSnapshot().running, true)
   assert.equal(fs.getLength(), 400)
   assert.equal(loaded.getStartTransitionCalls(), 1, 'wrapped in React.startTransition')
   assert.equal(docStub.queryAllCalls.length, 0, 'never uses querySelectorAll during trim')
   for (const c of [...cleanups].reverse()) c()
 })
 
-test('queued trim is cancelled by user wheel and aborted at execution if model started running', () => {
+test('queued trim is cancelled by user wheel and aborted by pending submission/motion before execution, while running alone no longer aborts', () => {
   const docStub = viewStub({ flow: true })
   const fs = fakeSession({ count: 2000, afterCount: 300 })
   const { ctx, cleanups } = buildApplyCtx(new Map([['s-1', fs]]))
@@ -631,8 +847,9 @@ test('queued trim is cancelled by user wheel and aborted at execution if model s
   const { mod, clock } = loaded
   mod.apply(ctx, undefined)
   const guard = loaded.intervals.find((i) => i.ms === mod.GUARD_INTERVAL_MS)
+  fs.setSnapshot({ running: true })
 
-  // Pass initial switch quiet window and run 1st trim.
+  // Pass initial switch quiet window and run 1st trim while running.
   clock.now += mod.QUIET_INTERACTION_MS + 200
   guard.fn()
   loaded.runScheduledTrim()
@@ -646,12 +863,56 @@ test('queued trim is cancelled by user wheel and aborted at execution if model s
   loaded.runScheduledTrim()
   assert.equal(fs.getCalls(), 1, 'wheel cancels queued trim before it runs')
 
-  // Model starts running after queueing but before execution -> pre-execution recheck aborts.
+  // Pending submission appears after queueing but before execution -> pre-execution recheck aborts.
   clock.now += mod.QUIET_INTERACTION_MS + 5000
   guard.fn()
-  fs.setSnapshot({ running: true })
+  fs.setSnapshot({ pendingSubmissions: [{ id: 'p1' }] })
   loaded.runScheduledTrim()
-  assert.equal(fs.getCalls(), 1, 're-checks session running state right before trim')
+  assert.equal(fs.getCalls(), 1, 're-checks pending submission right before trim')
+
+  // Input-fold / real row motion appears after queueing -> pre-execution recheck also aborts.
+  fs.setSnapshot({ pendingSubmissions: [] })
+  clock.now += mod.QUIET_INTERACTION_MS + 5000
+  guard.fn()
+  const baseQuery = docStub.document.onQuery
+  docStub.document.onQuery = (sel) => (sel.includes('data-input-fold') ? {} : baseQuery(sel))
+  loaded.runScheduledTrim()
+  assert.equal(fs.getCalls(), 1, 'motion/input-fold aborts queued trim at execution')
+  docStub.document.onQuery = baseQuery
+
+  // Clear motion and retry; model still running -> trim executes.
+  clock.now += mod.QUIET_INTERACTION_MS + 5000
+  guard.fn()
+  loaded.runScheduledTrim()
+  assert.equal(fs.getCalls(), 2, 'running state alone does not abort trim')
+  assert.equal(fs.session.getSnapshot().running, true)
+  for (const c of [...cleanups].reverse()) c()
+})
+
+test('urgent large windows use the shorter quiet window so repeated clicks cannot starve trimming', () => {
+  const docStub = viewStub({ flow: true })
+  const fs = fakeSession({ count: 500, afterCount: 300 })
+  fs.setSnapshot({ running: true })
+  const { ctx, cleanups } = buildApplyCtx(new Map([['s-1', fs]]))
+  const loaded = loadClient(docStub)
+  const { mod, clock } = loaded
+  mod.apply(ctx, undefined)
+  const guard = loaded.intervals.find((i) => i.ms === mod.GUARD_INTERVAL_MS)
+
+  // Pass initial switch protection while window is small (nothing scheduled).
+  clock.now += mod.QUIET_INTERACTION_MS + 500
+  guard.fn()
+  loaded.runScheduledTrim()
+  assert.equal(fs.getCalls(), 0)
+
+  // Window becomes huge; a click 1.3s ago is still within normal 4s quiet but past urgent 1.2s quiet.
+  fs.setCount(mod.TRIM_URGENT_EVENTS)
+  docStub.document.dispatch('pointerdown')
+  docStub.document.dispatch('pointerup')
+  clock.now += mod.TRIM_URGENT_QUIET_MS + 100
+  guard.fn()
+  loaded.runScheduledTrim()
+  assert.equal(fs.getCalls(), 1, 'urgent window trims after short quiet even during running')
   for (const c of [...cleanups].reverse()) c()
 })
 

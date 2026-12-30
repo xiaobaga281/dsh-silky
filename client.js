@@ -1,13 +1,17 @@
 /**
- * Client half (0.6.0): strictly non-invasive, frame-aware.
- * 1) Pure CSS `content-visibility: auto` skips layout/paint ONLY for direct child rows of the outer chat flow
- *    (never inner group scrollers, never hidden/until-found rows, never rows in fold motion). Official `until-found`
- *    visibility is never overridden. Fold/collapse measurement reads unchanged DOM geometry.
- * 2) Smart trim calls ONLY official `session.bufferOlder()` inside `React.startTransition` and a browser idle slot,
- *    re-validating user quiet, session state, conversation retention and motion right before executing.
+ * Client half (0.7.0): frame-aware, built for long-running sessions.
+ * 1) Pure CSS `content-visibility: auto` skips layout/paint for off-screen outer flow rows AND for member rows of a
+ *    flat/expanded process group (the long-running Turn layout). Capped inner group scrollers are never touched so
+ *    their exact scrollHeight / follow-to-bottom measurement stays intact. Hidden, animating, focused rows and input
+ *    fold batches stay fully laid out. Official `until-found` visibility is never overridden.
+ * 2) Smart trim runs during a model run too (not only after it ends): it first calls official `session.bufferOlder()`;
+ *    when a single mega Turn or huge recent Turns make that a no-op or leave too large a window, a strictly probed
+ *    step-aligned trim mirrors the official buffering sequence to release an older prefix at a `step/start` /
+ *    `turn/start` boundary. Runs only in a browser idle slot inside `React.startTransition`, after re-validating
+ *    user quiet, session state, conversation retention, no row animation/input fold/history paging.
  * 3) Background pause targets only verified looping decorative animations (including pseudo-elements and shimmer
  *    sweeps) while hidden, never CSS transitions, and defers resume until after the first foreground paint.
- * No component wrapping, no DOM observers, no session retain, no private state edits, no eventSource.replace.
+ * No component wrapping, no DOM observers, no session retain.
  */
 
 window.__ModuleLoader__.load({
@@ -19,10 +23,20 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-silky', STYLE_ID = 'dsh-silky-style', ROOT_ATTR = 'data-dsh-silky';
     const IDLE_ATTR = 'data-dsh-silky-idle';
     const ROW_ESTIMATE_PX = 72;
+    const INNER_ROW_ESTIMATE_PX = 56;
     /** Live published-window event count at or above which smart trim may release an older prefix. */
-    const TRIM_MIN_EVENTS = 1000;
+    const TRIM_MIN_EVENTS = 800;
     /** Optional row-count fallback gate for callers passing an explicit row count (runtime avoids DOM counting). */
     const TRIM_MIN_ROWS = 320;
+    /** Step-aligned trim keeps at least this many recent events / steps so the live tail stays readable and settled. */
+    const TRIM_KEEP_EVENTS = 280;
+    const TRIM_KEEP_STEPS = 2;
+    /** Refuse tiny/pointless step cuts that would just invalidate work and rebuild DOM for little gain. */
+    const TRIM_MIN_CUT_EVENTS = 200;
+    const TRIM_MIN_CUT_RATIO = 0.3;
+    /** A very large window may use a shorter quiet window so continuous clicking cannot starve trimming forever. */
+    const TRIM_URGENT_EVENTS = 1600;
+    const TRIM_URGENT_QUIET_MS = 1200;
     /** Minimum gap between two successful automatic trims of the same session. */
     const TRIM_COOLDOWN_MS = 30000;
     /** Shorter retry gap when the official method decides not to cut yet (tail still small or in flight). */
@@ -41,17 +55,21 @@ window.__ModuleLoader__.load({
     const ROW_SELECTOR = '[data-chat-flow-key]';
     /** Outermost chat column only: excludes ChatGroupSeat's nested `[data-chat-flow]` inner scroll content. */
     const MAIN_FLOW_SELECTOR = ':where([data-chat-flow]:not([data-chat-flow] [data-chat-flow]))';
-    /** Rows currently in fold/reveal motion OR inside an input fold batch (`data-input-fold` on the column). */
-    const MOTION_SELECTOR = '[data-chat-motion]:not([hidden]), [data-input-fold]';
+    /**
+     * Real motion only: a row actually collapsing/revealing, or an input-fold batch on the column.
+     * ChatView puts an empty `data-chat-motion` scope attribute on the whole column while the model runs; that is
+     * NOT a running animation and must not block either CSS skipping or smart trim.
+     */
+    const MOTION_SELECTOR = '[data-chat-motion="collapse"]:not([hidden]), [data-chat-motion="reveal"]:not([hidden]), [data-input-fold]';
 
     const zh = {
       'settings.title': '丝滑会话',
       'settings.description': '长会话、长跑、切换会话更顺滑，不改会话与折叠动画',
       'settings.error': '未能保存设置，请稍后重试',
       'detail.enabled.title': '离屏消息跳过排版',
-      'detail.enabled.description': '屏幕外的顶层消息暂不排版绘制，滚到附近自动显示',
-      'detail.autoTrim.title': '会话空闲时智能瘦身',
-      'detail.autoTrim.description': '停手且空闲时把旧内容收进「加载更早」，往上翻可展开',
+      'detail.enabled.description': '屏幕外消息和长任务过程暂不排版，滚到附近自动显示',
+      'detail.autoTrim.title': '智能瘦身（运行中也自动）',
+      'detail.autoTrim.description': '把旧内容收进「加载更早」，往上翻可展开，运行中也不卡',
       'detail.prewarm.title': '启动后预热最近会话',
       'detail.prewarm.description': '启动后分批预读最近活跃的 3 个历史会话，首次点开更快',
       'detail.idlePause.title': '窗口在后台时暂停装饰动效',
@@ -63,9 +81,9 @@ window.__ModuleLoader__.load({
       'settings.description': 'Smoother long chats, long runs and switches — chat records and fold motion untouched',
       'settings.error': 'Could not save the setting. Try again.',
       'detail.enabled.title': 'Skip layout for off-screen rows',
-      'detail.enabled.description': 'Top-level off-screen rows skip layout until scrolled near; motion rows stay full',
-      'detail.autoTrim.title': 'Smart trim when session is idle',
-      'detail.autoTrim.description': 'Moves older turns into Load earlier while idle; kept in memory, scroll up to read',
+      'detail.enabled.description': 'Off-screen messages and long-run process rows stay unrendered until scrolled near',
+      'detail.autoTrim.title': 'Smart trim, including during runs',
+      'detail.autoTrim.description': 'Moves older content into Load earlier while streaming too; scroll up to read',
       'detail.prewarm.title': 'Preload latest chats after startup',
       'detail.prewarm.description': 'Gently preloads the 3 most recently active historical chats for faster first open',
       'detail.idlePause.title': 'Pause decorative motion in background',
@@ -85,10 +103,14 @@ window.__ModuleLoader__.load({
      *   at specificity (0,1,1). Override selectors have (0,4,1) and exclude `[hidden]` so Chromium's UA rule for
      *   `hidden="until-found"` is never overridden.
      * - Column-level `data-chat-motion` (model running) does NOT disable off-screen skipping; only rows with
-     *   their own `data-chat-motion` get full layout.
+     *   their own real fold/reveal `data-chat-motion` value get full layout.
+     * - Flat/expanded process-group member rows (`[data-group-expanded-mode]`, the layout used by the live running
+     *   Turn) are direct flow rows in the outer scroller, so they get the same off-screen skip; capped inner group
+     *   scrollers (`[data-step-process-body]` with its own scrollHeight/follow logic) are deliberately untouched.
      */
-    function buildCss(rowEstimate = ROW_ESTIMATE_PX) {
+    function buildCss(rowEstimate = ROW_ESTIMATE_PX, innerRowEstimate = INNER_ROW_ESTIMATE_PX) {
       const estimate = Number.isFinite(rowEstimate) && rowEstimate > 0 ? Math.round(rowEstimate) : ROW_ESTIMATE_PX;
+      const innerEstimate = Number.isFinite(innerRowEstimate) && innerRowEstimate > 0 ? Math.round(innerRowEstimate) : INNER_ROW_ESTIMATE_PX;
       const scope = `html[${ROOT_ATTR}="on"]`;
       const mainFlow = `${scope} ${MAIN_FLOW_SELECTOR}`;
       const parents = [
@@ -101,6 +123,14 @@ window.__ModuleLoader__.load({
         `${p} > [data-chat-flow-key][data-chat-motion]:not([hidden])`,
         `${p} > [data-chat-flow-key]:focus-within:not([hidden])`,
       ]).join(',');
+      // Expanded (uncapped) group members live in the outer flow just like top-level rows. Exclude anything with
+      // row motion, hidden or inside an input-fold batch; capped group scrollers have no `data-group-expanded-mode`.
+      const innerParents = `${scope} :where([data-chat-group-key][data-group-expanded-mode]:not([data-chat-motion]):not([hidden]):not([data-input-fold] *)) [data-step-process-content]`;
+      const innerSkip = `${innerParents} > ${rowGuard}`;
+      const innerFull = [
+        `${innerParents} > [data-chat-flow-key][data-chat-motion]:not([hidden])`,
+        `${innerParents} > [data-chat-flow-key]:focus-within:not([hidden])`,
+      ].join(',');
       // Specificity (0,3,2) or higher via `html[a][b] body X` beats all module-level animation selectors without `!important`.
       const idleScope = `html[${ROOT_ATTR}="on"][${IDLE_ATTR}="on"] body`;
       const pauseTargets = [
@@ -110,8 +140,11 @@ window.__ModuleLoader__.load({
       ].map((target) => `${idleScope} ${target}`).join(',');
       return `/* dsh-silky: top-level off-screen chat rows skip layout and paint */`
         + `${skip}{content-visibility:auto;contain-intrinsic-size:auto ${estimate}px}`
-        + `/* dsh-silky: rows in fold motion or keyboard focus keep full layout */`
+        + `/* dsh-silky: rows in fold motion, input fold or keyboard focus keep full layout */`
         + `${full}{content-visibility:visible}`
+        + `/* dsh-silky: expanded long-run process rows skip off-screen layout; capped group scrollers untouched */`
+        + `${innerSkip}{content-visibility:auto;contain-intrinsic-size:auto ${innerEstimate}px}`
+        + `${innerFull}{content-visibility:visible}`
         + `/* dsh-silky: hidden window pauses looping decorative animations only, never transitions */`
         + `${pauseTargets}{animation-play-state:paused}`;
     }
@@ -193,9 +226,10 @@ window.__ModuleLoader__.load({
 
     /**
      * Pure predicate: may smart trim run right now?
-     * Requires master switch, following tail, no fold/input-fold motion, no history paging, session not running,
-     * no pending submissions, user idle long enough, cooldown/backoff satisfied, and either a live event count
-     * above threshold or an explicitly supplied row count above threshold.
+     * Requires master switch, following tail, no real row motion/input fold, no history paging, no pending submissions,
+     * retention, user quiet long enough (shorter for very large windows so repeated clicking cannot starve trim),
+     * cooldown/backoff satisfied, and either a live event count above threshold or a supplied row count above threshold.
+     * Running is intentionally allowed: a long model run must not let the window grow without bound.
      */
     function shouldTrim(state, timing = {}) {
       try {
@@ -203,7 +237,6 @@ window.__ModuleLoader__.load({
         if (state.enabled !== true) return false;
         if (state.followingTail !== true) return false;
         if (state.motion === true || state.historyBusy === true) return false;
-        if (state.running === true || state.running === undefined) return false;
         if (state.pendingSubmissions === true) return false;
         if (state.historyIdle === false) return false;
         if (state.retainedConversation === false) return false;
@@ -218,7 +251,12 @@ window.__ModuleLoader__.load({
           if (typeof state.rows !== 'number' || !(state.rows >= minRows)) return false;
         }
         const now = Number.isFinite(timing.now) ? timing.now : Date.now();
-        const quietMs = Number.isFinite(timing.quietMs) ? timing.quietMs : QUIET_INTERACTION_MS;
+        const urgentEvents = Number.isFinite(timing.urgentEvents) ? timing.urgentEvents : TRIM_URGENT_EVENTS;
+        const urgentQuiet = Number.isFinite(timing.urgentQuietMs) ? timing.urgentQuietMs : TRIM_URGENT_QUIET_MS;
+        const adaptiveQuiet = hasEvents && state.events >= urgentEvents
+          ? Math.min(QUIET_INTERACTION_MS, urgentQuiet)
+          : QUIET_INTERACTION_MS;
+        const quietMs = Number.isFinite(timing.quietMs) ? timing.quietMs : adaptiveQuiet;
         const lastInteraction = Number.isFinite(timing.lastInteractionAt) ? timing.lastInteractionAt : 0;
         if (lastInteraction > 0 && now - lastInteraction < quietMs) return false;
         const cooldown = Number.isFinite(timing.cooldownMs) ? timing.cooldownMs : TRIM_COOLDOWN_MS;
@@ -297,7 +335,7 @@ window.__ModuleLoader__.load({
       } catch { return undefined; }
     }
 
-    /** Read-only session idle check built on public Session.getSnapshot() fields and official retention info. */
+    /** Read-only session eligibility check built on public Session.getSnapshot() fields and official retention info. */
     function sessionQuietForBufferOlder(session, extra = {}) {
       try {
         if (session === null || typeof session !== 'object' || typeof session.bufferOlder !== 'function') {
@@ -309,8 +347,8 @@ window.__ModuleLoader__.load({
         const historyIdle = historyLoadStatus === undefined || historyLoadStatus === 'idle';
         const pending = Array.isArray(snap.pendingSubmissions) ? snap.pendingSubmissions.length > 0 : (snap.pendingSubmissions !== undefined && snap.pendingSubmissions !== 0 && snap.pendingSubmissions !== false);
         const running = snap.running === true;
-        let ok = running === false
-          && snap.openState === 'open'
+        // Running is allowed: only paging/submission/retention/motion make the window unsafe to cut.
+        let ok = snap.openState === 'open'
           && snap.loadingOlder !== true
           && historyIdle
           && snap.removed !== true
@@ -334,10 +372,133 @@ window.__ModuleLoader__.load({
       } catch { return -1; }
     }
 
+    function isDurableEntry(entry) {
+      return entry !== null && typeof entry === 'object' && entry.type === 'event';
+    }
+
     /**
-     * Calls ONLY the official public `session.bufferOlder()` method.
-     * Never writes session.baseSeq, hasMore, historyWasPartial, never calls eventSource.replace or session.retain.
-     * Synchronous entry replacement happens inside DSH; React unmounting is made yieldable by callers via startTransition.
+     * Pure planner for step-aligned trimming. Scans backwards and returns the latest `step/start` / `turn/start`
+     * boundary that keeps at least `keepEvents` recent entries AND `keepSteps` steps (or a turn start with a step
+     * already kept). Returns start=0 when no boundary, a transient prefix, or too small a cut would result.
+     */
+    function planStepTrim(entries, options = {}) {
+      try {
+        if (!Array.isArray(entries) || entries.length < 2) {
+          return { start: 0, before: Array.isArray(entries) ? entries.length : 0, after: Array.isArray(entries) ? entries.length : 0, reason: 'too-small' };
+        }
+        const keepEvents = Number.isFinite(options.keepEvents) ? Math.max(1, Math.floor(options.keepEvents)) : TRIM_KEEP_EVENTS;
+        const keepSteps = Number.isFinite(options.keepSteps) ? Math.max(1, Math.floor(options.keepSteps)) : TRIM_KEEP_STEPS;
+        const minCut = Number.isFinite(options.minCutEvents) ? Math.max(1, Math.floor(options.minCutEvents)) : TRIM_MIN_CUT_EVENTS;
+        const minRatio = Number.isFinite(options.minCutRatio) ? options.minCutRatio : TRIM_MIN_CUT_RATIO;
+        const n = entries.length;
+        let stepsKept = 0;
+        let start = 0;
+        for (let i = n - 1; i >= 1; i--) {
+          const entry = entries[i];
+          if (entry === null || typeof entry !== 'object' || entry.type !== 'event') continue;
+          const type = entry.event?.type;
+          if (type === 'step/start') {
+            const tail = n - i;
+            const stepsWithThis = stepsKept + 1;
+            if (tail >= keepEvents && stepsWithThis >= keepSteps) { start = i; break; }
+            stepsKept = stepsWithThis;
+          } else if (type === 'turn/start') {
+            const tail = n - i;
+            if (tail >= keepEvents && stepsKept >= 1) { start = i; break; }
+          }
+        }
+        if (!(start > 0)) return { start: 0, before: n, after: n, reason: 'no-boundary' };
+        const first = entries[start];
+        if (first === null || typeof first !== 'object' || first.type !== 'event' || !Number.isSafeInteger(first.event?.seq) || first.event.seq < 0) {
+          return { start: 0, before: n, after: n, reason: 'bad-boundary' };
+        }
+        for (let i = 0; i < start; i++) {
+          if (!isDurableEntry(entries[i])) return { start: 0, before: n, after: n, reason: 'transient-prefix' };
+        }
+        const cut = start;
+        if (cut < minCut || cut / n < minRatio) return { start: 0, before: n, after: n, reason: 'too-little' };
+        return { start, before: n, after: n - start, reason: 'ok' };
+      } catch {
+        const n = Array.isArray(entries) ? entries.length : 0;
+        return { start: 0, before: n, after: n, reason: 'error' };
+      }
+    }
+
+    /**
+     * Strict capability probe for DSH Session internals used by the step-aligned trim fallback. If any expected
+     * own field/method is missing or shaped differently (e.g. a future DSH refactor), return false and only the
+     * official public `bufferOlder()` remains in use.
+     */
+    function canStepTrim(session) {
+      try {
+        if (session === null || typeof session !== 'object') return false;
+        if (typeof session.bufferOlder !== 'function' || typeof session.consumeOlder !== 'function') return false;
+        if (typeof session.getSnapshot !== 'function') return false;
+        const snap = session.getSnapshot();
+        if (snap === null || typeof snap !== 'object' || snap.openState !== 'open') return false;
+        if (snap.loadingOlder === true || snap.removed === true) return false;
+        if (snap.historyLoadStatus !== undefined && snap.historyLoadStatus !== 'idle') return false;
+        const pending = Array.isArray(snap.pendingSubmissions)
+          ? snap.pendingSubmissions.length > 0
+          : (snap.pendingSubmissions !== undefined && snap.pendingSubmissions !== 0 && snap.pendingSubmissions !== false);
+        if (pending) return false;
+        if (session.olderRequest !== null || session.pendingHistory !== null) return false;
+        const events = session.events;
+        if (events === null || typeof events !== 'object' || typeof events.bufferOlder !== 'function') return false;
+        for (const key of ['baseSeq', 'hasMore', 'historyWasPartial']) {
+          const descriptor = Object.getOwnPropertyDescriptor(session, key);
+          if (descriptor === undefined || descriptor.writable !== true) return false;
+        }
+        const eventSource = session.eventSource;
+        if (eventSource === null || typeof eventSource !== 'object') return false;
+        if (typeof eventSource.getSnapshot !== 'function' || typeof eventSource.replace !== 'function') return false;
+        const notifier = session.notifier;
+        if (notifier === null || typeof notifier !== 'object' || typeof notifier.markDirty !== 'function') return false;
+        return true;
+      } catch { return false; }
+    }
+
+    /**
+     * Mirrors the official Session.bufferOlder() buffering sequence but cuts at a step/turn boundary chosen by
+     * planStepTrim so a single mega Turn (or huge recent Turns) cannot keep the live window unbounded.
+     */
+    function stepTrimSession(session) {
+      if (!canStepTrim(session)) return { ok: false, reason: 'unsupported', before: -1, after: -1, trimmed: 0 };
+      const before = publishedEventCount(session, undefined);
+      if (before < 0) return { ok: false, reason: 'unsupported', before, after: before, trimmed: 0 };
+      try {
+        session.consumeOlder();
+        if (!canStepTrim(session)) return { ok: false, reason: 'unsupported', before, after: before, trimmed: 0 };
+        const events = session.events;
+        const snapshot = session.eventSource.getSnapshot();
+        const entries = snapshot?.entries;
+        if (!Array.isArray(entries)) return { ok: false, reason: 'unsupported', before, after: before, trimmed: 0 };
+        const plan = planStepTrim(entries);
+        if (plan.reason !== 'ok') {
+          return { ok: false, reason: plan.reason === 'too-little' || plan.reason === 'no-boundary' ? 'noop' : 'unsupported', stepReason: plan.reason, before: entries.length, after: entries.length, trimmed: 0 };
+        }
+        const older = entries.slice(0, plan.start);
+        const kept = entries.slice(plan.start);
+        const first = kept[0];
+        const prevHasMore = session.hasMore === true;
+        events.bufferOlder(older, first.event.seq, prevHasMore);
+        session.baseSeq = first.event.seq;
+        session.hasMore = true;
+        session.historyWasPartial = true;
+        session.eventSource.replace(kept, true);
+        session.notifier.markDirty();
+        const after = publishedEventCount(session, undefined);
+        const finalAfter = after >= 0 ? after : kept.length;
+        return { ok: finalAfter < entries.length, reason: finalAfter < entries.length ? 'trimmed' : 'noop', mode: 'step', before: entries.length, after: finalAfter, trimmed: Math.max(0, entries.length - finalAfter) };
+      } catch {
+        return { ok: false, reason: 'error', before, after: publishedEventCount(session, undefined), trimmed: 0 };
+      }
+    }
+
+    /**
+     * Smart trim: first calls official `session.bufferOlder()`; when the window is still >= TRIM_MIN_EVENTS
+     * (official is a no-op for a single mega Turn and keeps at least two whole Turns), falls back to the guarded
+     * step-aligned trim. All replacements are synchronous; callers wrap them in startTransition at an idle slot.
      */
     function trimSessionWindow(session) {
       if (session === null || typeof session !== 'object' || typeof session.bufferOlder !== 'function') {
@@ -351,8 +512,22 @@ window.__ModuleLoader__.load({
       }
       const after = publishedEventCount(session, undefined);
       if (before < 0 || after < 0) return { ok: true, reason: 'unknown', before, after, trimmed: 0 };
-      if (after >= before) return { ok: false, reason: 'noop', before, after, trimmed: 0 };
-      return { ok: true, reason: 'trimmed', before, after, trimmed: before - after };
+      const officialTrimmed = after < before;
+      if (!officialTrimmed && after < TRIM_MIN_EVENTS) return { ok: false, reason: 'noop', before, after, trimmed: 0 };
+      if (after >= TRIM_MIN_EVENTS) {
+        try {
+          const step = stepTrimSession(session);
+          const stepAfter = step.after >= 0 ? step.after : publishedEventCount(session, undefined);
+          if (step.ok && stepAfter >= 0 && stepAfter < after) {
+            return { ok: true, reason: 'trimmed', mode: officialTrimmed ? 'official+step' : 'step', before, after: stepAfter, trimmed: before - stepAfter };
+          }
+          if (step.reason === 'error' && !officialTrimmed) {
+            return { ok: false, reason: 'error', before, after: publishedEventCount(session, undefined), trimmed: 0 };
+          }
+        } catch { /* fall back to the official result below */ }
+      }
+      if (officialTrimmed) return { ok: true, reason: 'trimmed', mode: 'official', before, after, trimmed: before - after };
+      return { ok: false, reason: 'noop', before, after, trimmed: 0 };
     }
 
     function trimActiveSession(ctx) {
@@ -614,14 +789,18 @@ window.__ModuleLoader__.load({
           };
         };
 
+        const MIN_QUIET_MS = Math.min(QUIET_INTERACTION_MS, TRIM_URGENT_QUIET_MS);
         const runTrimNow = (expectedId) => {
           cancelScheduled = null;
           try {
             if (disposed || !enabledNow() || preferences.autoTrim.ref.getSnapshot() === false) return;
+            if (pointerHeld) return;
             const isHidden = doc.visibilityState === 'hidden' || doc.hidden === true;
             if (isHidden) return;
             const now = Date.now();
-            if (now - lastInteractionAt < QUIET_INTERACTION_MS) return;
+            // Only the shortest quiet window is checked here; the full adaptive quiet check runs in shouldTrim below.
+            if (now - lastInteractionAt < MIN_QUIET_MS) return;
+            if (now - lastSwitchAt < QUIET_INTERACTION_MS) return;
             const target = activeTrimTarget(ctx);
             if (target === null || (expectedId !== undefined && target.id !== expectedId)) return;
             const view = readViewState(doc);
@@ -659,10 +838,11 @@ window.__ModuleLoader__.load({
         const tick = () => {
           try {
             if (disposed || !enabledNow() || preferences.autoTrim.ref.getSnapshot() === false) return;
+            if (pointerHeld) return;
             if (doc.visibilityState === 'hidden' || doc.hidden === true) return;
             const now = Date.now();
             // Pure timestamp and memory checks first — no DOM access unless potentially ready.
-            if (now - lastInteractionAt < QUIET_INTERACTION_MS) return;
+            if (now - lastInteractionAt < MIN_QUIET_MS) return;
             if (now - lastSwitchAt < QUIET_INTERACTION_MS) return;
             if (cancelScheduled !== null) return;
             const target = activeTrimTarget(ctx);
@@ -679,6 +859,10 @@ window.__ModuleLoader__.load({
             if (lastNoopAt > 0 && now - lastNoopAt < NOOP_RETRY_MS) return;
             const eventsCount = publishedEventCount(target.session, target.binding);
             if (eventsCount >= 0 && eventsCount < TRIM_MIN_EVENTS) return;
+            // Adaptive quiet check still uses only memory timestamps: huge windows may trim after 1.2s quiet,
+            // ordinary windows need the full 4s. This happens before any DOM query.
+            const neededQuiet = eventsCount >= TRIM_URGENT_EVENTS ? MIN_QUIET_MS : QUIET_INTERACTION_MS;
+            if (now - lastInteractionAt < neededQuiet) return;
             // Only now touch DOM, with at most 4 O(1) early-exit queries.
             const view = readViewState(doc);
             if (!shouldTrim({
@@ -784,9 +968,10 @@ window.__ModuleLoader__.load({
     return {
       inject, apply, buildCss, readViewState, shouldTrim, trimActiveSession, trimSessionWindow,
       activeTrimTarget, sessionQuietForBufferOlder, publishedEventCount, readConversationRetention,
-      scheduleAtIdle, setRootSwitch,
-      ROW_ESTIMATE_PX, ROOT_ATTR, STYLE_ID, IDLE_ATTR, MOTION_SELECTOR, ROW_SELECTOR, MAIN_FLOW_SELECTOR,
-      TRIM_MIN_EVENTS, TRIM_MIN_ROWS, TRIM_COOLDOWN_MS, NOOP_RETRY_MS, ERROR_BACKOFF_MS, QUIET_INTERACTION_MS,
+      scheduleAtIdle, setRootSwitch, planStepTrim, canStepTrim, stepTrimSession,
+      ROW_ESTIMATE_PX, INNER_ROW_ESTIMATE_PX, ROOT_ATTR, STYLE_ID, IDLE_ATTR, MOTION_SELECTOR, ROW_SELECTOR, MAIN_FLOW_SELECTOR,
+      TRIM_MIN_EVENTS, TRIM_MIN_ROWS, TRIM_KEEP_EVENTS, TRIM_KEEP_STEPS, TRIM_MIN_CUT_EVENTS, TRIM_MIN_CUT_RATIO,
+      TRIM_URGENT_EVENTS, TRIM_URGENT_QUIET_MS, TRIM_COOLDOWN_MS, NOOP_RETRY_MS, ERROR_BACKOFF_MS, QUIET_INTERACTION_MS,
       GUARD_INTERVAL_MS, POST_RUN_SETTLE_MS, IDLE_CALLBACK_TIMEOUT_MS, NS,
     };
   },

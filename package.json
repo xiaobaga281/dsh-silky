@@ -1,6 +1,6 @@
 {
   "name": "dsh-silky",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "丝滑会话：让 DSH 长会话、长时间运行和切换会话保持顺滑的轻量优化插件。",
   "license": "MIT",
   "author": "xiaobaga281",

@@ -251,7 +251,7 @@ test('apply tolerates a host without sessionQuery or without scope.get', () => {
   assert.doesNotThrow(() => host.apply({ inject(_d, cb) { cb({ sessionQuery: { listSessions: async () => [], observeSession: async () => null }, effect: (fn) => fn() }) } }, undefined))
 })
 
-test('host config exposes only the four safe switches and package is at 0.6.0', async () => {
+test('host config exposes only the four safe switches and package is at 0.7.0', async () => {
   const text = await readFile(new URL('../index.js', import.meta.url), 'utf8')
   for (const field of ['enabled', 'autoTrim', 'idlePause', 'prewarm']) {
     assert.ok(text.includes(`  ${field}: z.boolean().default(true)`), `config field: ${field}`)
@@ -259,7 +259,7 @@ test('host config exposes only the four safe switches and package is at 0.6.0', 
   assert.ok(!text.includes('lazyMount:'))
   assert.ok(!text.includes('prefetch:'))
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.7.0')
   assert.ok(pkg.keywords.includes('long-running'))
   assert.ok(pkg.keywords.includes('session-switch'))
 })
